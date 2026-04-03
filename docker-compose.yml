@@ -1,0 +1,11 @@
+# docker-compose.yml — roda apenas o app-teste isolado (sem o agente)
+# Para o stack completo com agente, use: ../agente-ia/docker-compose.test.yml
+
+services:
+  app-teste:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - SSH_AUTHORIZED_KEY=${SSH_AUTHORIZED_KEY:-}
+    restart: unless-stopped
