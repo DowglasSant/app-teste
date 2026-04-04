@@ -30,6 +30,7 @@ fi
 SSH_PID=$!
 echo "[entrypoint] sshd iniciado (PID $SSH_PID)"
 
-# Inicia a aplicação
+# Inicia a aplicação e redireciona saída para /var/log/app.log
+# (necessário para o agente-watcher fazer tail via SSH)
 echo "[entrypoint] iniciando app-teste..."
-exec /app/app-teste
+/app/app-teste 2>&1 | tee /var/log/app.log
