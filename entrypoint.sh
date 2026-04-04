@@ -30,6 +30,6 @@ fi
 SSH_PID=$!
 echo "[entrypoint] sshd iniciado (PID $SSH_PID)"
 
-# Inicia a aplicação
+# Inicia a aplicação — logs vão para stdout E para arquivo (para o agente via SSH)
 echo "[entrypoint] iniciando app-teste..."
-exec /app/app-teste
+exec /app/app-teste 2>&1 | tee /var/log/app.log

@@ -14,16 +14,15 @@ import (
 type User struct {
 	ID    int
 	Name  string
-	Email *string // ponteiro — pode ser nil, o que vai causar panic
+	Email *string // ponteiro — pode ser nil
 }
 
 func strPtr(s string) *string { return &s }
 
 // users é o "banco de dados" em memória.
-// BUG 1: User 2 tem Email nil — qualquer acesso a *user.Email vai panicar.
 var users = map[int]*User{
 	1: {ID: 1, Name: "Alice", Email: strPtr("alice@example.com")},
-	2: {ID: 2, Name: "Bob", Email: nil}, // <- Email nil intencional
+	2: {ID: 2, Name: "Bob", Email: nil}, // Email nil — tratado com segurança
 	3: {ID: 3, Name: "Carol", Email: strPtr("carol@example.com")},
 }
 
@@ -47,8 +46,7 @@ func main() {
 	// Middleware de recovery — captura panics, loga como ERROR e retorna 500
 	handler := withRecovery(withLogging(mux))
 
-	// Goroutine com bug que gera erros periódicos
-	// BUG 3: tenta escrever em mapa nil a cada 45 segundos
+	// Goroutine de worker em background
 	go buggyWorker()
 
 	slog.Info("app-teste: servidor iniciado", "addr", ":8080")
@@ -64,7 +62,7 @@ func healthHandler(w http.ResponseWriter, _ *http.Request) {
 }
 
 // getUserHandler retorna dados de um usuário.
-// BUG 1: dereferences *user.Email sem checar nil → panic em user 2.
+// FIX 1: verifica se user.Email é nil antes de desreferenciar o ponteiro.
 func getUserHandler(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	id, err := strconv.Atoi(idStr)
@@ -79,21 +77,31 @@ func getUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// BUG: *user.Email vai panicar quando Email == nil (user id=2)
+	// FIX: trata Email nil com segurança, retornando string vazia
+	email := ""
+	if user.Email != nil {
+		email = *user.Email
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{ //nolint:errcheck
 		"name":  user.Name,
-		"email": *user.Email,
+		"email": email,
 	})
 }
 
 // divideHandler divide dois números.
-// BUG 2: divisão por zero quando b=0 → panic.
+// FIX 2: retorna HTTP 400 quando divisor é zero, evitando panic.
 func divideHandler(w http.ResponseWriter, r *http.Request) {
 	a, _ := strconv.Atoi(r.URL.Query().Get("a"))
 	b, _ := strconv.Atoi(r.URL.Query().Get("b"))
 
-	// BUG: sem checar b == 0
+	// FIX: guarda contra divisão por zero
+	if b == 0 {
+		http.Error(w, "divisor não pode ser zero", http.StatusBadRequest)
+		return
+	}
+
 	result := a / b
 
 	w.Header().Set("Content-Type", "application/json")
@@ -101,7 +109,7 @@ func divideHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // processHandler processa um payload JSON.
-// BUG: escreve em mapa não inicializado quando cache é nil.
+// FIX 3: inicializa o mapa cache com make antes de escrever nele.
 func processHandler(w http.ResponseWriter, r *http.Request) {
 	var payload map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -109,10 +117,10 @@ func processHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// BUG: cache nunca é inicializado — escrita vai panicar
-	var cache map[string]any
+	// FIX: inicializa o mapa antes de escrever
+	cache := make(map[string]any)
 	for k, v := range payload {
-		cache[k] = v // panic: assignment to entry in nil map
+		cache[k] = v
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -120,27 +128,23 @@ func processHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // triggerHandler aciona bugs manualmente via GET /trigger/{bug}.
-// Útil para testar o watcher sem esperar o worker.
+// Útil para testes.
 func triggerHandler(w http.ResponseWriter, r *http.Request) {
 	bug := r.PathValue("bug")
 	switch bug {
 	case "nil-pointer":
-		// Aciona bug 1: GET /users/2
-		getUserHandler(w, r.WithContext(r.Context()))
 		http.Redirect(w, r, "/users/2", http.StatusFound)
 	case "divide-zero":
-		// Redireciona para rota com divisão por zero
 		http.Redirect(w, r, "/divide?a=10&b=0", http.StatusFound)
 	case "nil-map":
-		// Aciona processHandler com payload válido
 		http.Redirect(w, r, "/process", http.StatusFound)
 	default:
 		http.Error(w, "bug desconhecido. opções: nil-pointer, divide-zero, nil-map", http.StatusBadRequest)
 	}
 }
 
-// buggyWorker roda em background e falha periodicamente.
-// BUG 3: tenta escrever em mapa nil, gerando panic a cada 45s.
+// buggyWorker roda em background periodicamente.
+// FIX 4: inicializa o mapa com make antes de escrever nele.
 func buggyWorker() {
 	ticker := time.NewTicker(45 * time.Second)
 	defer ticker.Stop()
@@ -156,8 +160,10 @@ func buggyWorker() {
 				}
 			}()
 
-			var cache map[string]int // nil map — intencional
-			cache["tick"] = 1       // panic: assignment to entry in nil map
+			// FIX: inicializa o mapa antes de escrever
+			cache := make(map[string]int)
+			cache["tick"] = 1
+			slog.Debug("worker: tick processado", "cache", cache)
 		}()
 	}
 }
@@ -165,7 +171,6 @@ func buggyWorker() {
 // ── Middlewares ──────────────────────────────────────────────────────────────
 
 // withRecovery captura panics, loga como ERROR com stack trace e retorna 500.
-// Sem esse middleware, um panic derrubaria o servidor inteiro.
 func withRecovery(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
