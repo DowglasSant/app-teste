@@ -1,30 +1,279 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"os"
-	"runtime/debug"
-	"strconv"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// User representa um usuário do sistema.
-type User struct {
-	ID    int
-	Name  string
-	Email *string // ponteiro — pode ser nil
+// ── Domain types ──────────────────────────────────────────────────────────────
+
+type Product struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Price int    `json:"price"` // cents
+	Stock int    `json:"stock"`
 }
 
-func strPtr(s string) *string { return &s }
-
-// users é o "banco de dados" em memória.
-var users = map[int]*User{
-	1: {ID: 1, Name: "Alice", Email: strPtr("alice@example.com")},
-	2: {ID: 2, Name: "Bob", Email: nil},
-	3: {ID: 3, Name: "Carol", Email: strPtr("carol@example.com")},
+type OrderRequest struct {
+	ProductID string `json:"product_id"`
+	Quantity  int    `json:"quantity"`
 }
+
+type OrderResult struct {
+	OrderID   string `json:"order_id"`
+	ProductID string `json:"product_id"`
+	Quantity  int    `json:"quantity"`
+	Total     int    `json:"total"` // cents
+}
+
+// ── Shared state ──────────────────────────────────────────────────────────────
+
+var (
+	inventoryMu sync.RWMutex
+	inventory   = map[string]*Product{
+		"sku-001": {ID: "sku-001", Name: "Wireless Keyboard", Price: 4999, Stock: 10},
+		"sku-002": {ID: "sku-002", Name: "USB-C Hub", Price: 2999, Stock: 5},
+		"sku-003": {ID: "sku-003", Name: "Monitor Stand", Price: 7999, Stock: 3},
+	}
+
+	// orderSeq uses atomic correctly — intentional contrast to make a reviewer
+	// think the developer is fluent with concurrency-safe operations.
+	orderSeq atomic.Int64
+
+	// BUG 1 — totalOrders and totalRevenue are incremented concurrently
+	// without synchronization. A plain int64++ compiles to a load+add+store
+	// sequence that is NOT atomic; under concurrent goroutines the CPU can
+	// interleave these three steps, causing lost updates and silent drift.
+	// `go test -race` catches this; regular tests won't.
+	// The presence of atomic.Int64 above makes reviewers assume the author
+	// understood the requirement — which is exactly why this slips through.
+	totalOrders  int64
+	totalRevenue int64
+)
+
+// ── Inventory helpers ─────────────────────────────────────────────────────────
+
+// reserveStock checks availability then decrements stock.
+//
+// BUG 2 — TOCTOU (Time-Of-Check / Time-Of-Use) race condition.
+//
+// The availability check runs under RLock. That lock is RELEASED before
+// acquiring WLock to perform the decrement. The gap between RUnlock and
+// WLock is a race window: a second concurrent request can read the same
+// (still-positive) stock value, pass the same availability check, and
+// reach the decrement — causing both to subtract from stock independently,
+// driving it negative (oversell).
+//
+// This pattern looks correct to most reviewers because every individual
+// critical section is properly guarded. The bug lives in the transition
+// between sections. Go's sync.RWMutex cannot atomically upgrade a read
+// lock to a write lock, so developers commonly fall into this pattern.
+//
+// The fix is a single WLock covering both check and decrement.
+func reserveStock(productID string, qty int) (*Product, error) {
+	// Phase 1: read current stock under read lock.
+	inventoryMu.RLock()
+	product, ok := inventory[productID]
+	if !ok {
+		inventoryMu.RUnlock()
+		return nil, fmt.Errorf("product not found: %s", productID)
+	}
+	available := product.Stock
+	inventoryMu.RUnlock() // ← lock released here
+
+	// ← RACE WINDOW: another goroutine can enter Phase 1, observe the same
+	//   `available` value, pass the check below, and reach Phase 2 simultaneously.
+
+	if available < qty {
+		return nil, fmt.Errorf("insufficient stock: have %d, need %d", available, qty)
+	}
+
+	// Phase 2: decrement under write lock.
+	inventoryMu.Lock()
+	defer inventoryMu.Unlock()
+	// Both racing goroutines eventually arrive here and each subtracts qty —
+	// total deduction is 2×qty, stock can go negative.
+	product.Stock -= qty
+	return product, nil
+}
+
+// ── Handlers ──────────────────────────────────────────────────────────────────
+
+func healthHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"}) //nolint:errcheck
+}
+
+func listProductsHandler(w http.ResponseWriter, _ *http.Request) {
+	inventoryMu.RLock()
+	defer inventoryMu.RUnlock()
+
+	products := make([]*Product, 0, len(inventory))
+	for _, p := range inventory {
+		products = append(products, p)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(products) //nolint:errcheck
+}
+
+func getProductHandler(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	inventoryMu.RLock()
+	product, ok := inventory[id]
+	inventoryMu.RUnlock()
+
+	if !ok {
+		http.Error(w, "product not found", http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(product) //nolint:errcheck
+}
+
+func createOrderHandler(w http.ResponseWriter, r *http.Request) {
+	var req OrderRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	if req.Quantity <= 0 {
+		http.Error(w, "quantity must be positive", http.StatusBadRequest)
+		return
+	}
+
+	result, err := processOrder(r.Context(), req)
+	if err != nil {
+		slog.Error("order failed", "product_id", req.ProductID, "qty", req.Quantity, "err", err)
+		totalOrders++ // BUG 1: unprotected
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+
+	totalOrders++                          // BUG 1: unprotected
+	totalRevenue += int64(result.Total)    // BUG 1: unprotected
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(result) //nolint:errcheck
+}
+
+func statsHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"total_orders":   totalOrders,
+		"total_revenue":  totalRevenue,
+		"order_sequence": orderSeq.Load(),
+		"goroutines":     runtime.NumGoroutine(),
+	}) //nolint:errcheck
+}
+
+// ── Order processing ──────────────────────────────────────────────────────────
+
+// processOrder executes an order with a hard deadline.
+//
+// BUG 3 — Goroutine leak via time.After.
+//
+// time.After(d) internally creates a time.Timer whose channel is sent to
+// after d. When the order completes before the timeout fires (the common
+// case), the select returns on the `ch` channel — but the underlying timer
+// is NEVER stopped. It remains alive in the Go runtime's timer heap for the
+// full 5 seconds, keeping the backing goroutine and channel allocated.
+//
+// At 200 requests/second this sustains ~1 000 leaked timer objects at any
+// point in time. The goroutine count visible via /stats climbs steadily.
+// Under sustained load this manifests as elevated memory and GC pressure.
+//
+// The fix is one line: replace time.After with time.NewTimer and call
+// timer.Stop() in a defer. This is documented in the time.After godoc
+// ("The underlying Timer will not be recovered by the garbage collector
+// if the timer fires"), yet it appears frequently in real codebases.
+func processOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
+	type outcome struct {
+		result *OrderResult
+		err    error
+	}
+
+	ch := make(chan outcome, 1)
+
+	go func() {
+		// Simulate variable processing latency (payment gateway, DB write, …)
+		time.Sleep(time.Duration(rand.IntN(80)+20) * time.Millisecond)
+
+		product, err := reserveStock(req.ProductID, req.Quantity)
+		if err != nil {
+			ch <- outcome{err: err}
+			return
+		}
+
+		seq := orderSeq.Add(1)
+		ch <- outcome{result: &OrderResult{
+			OrderID:   fmt.Sprintf("ORD-%06d", seq),
+			ProductID: req.ProductID,
+			Quantity:  req.Quantity,
+			Total:     product.Price * req.Quantity,
+		}}
+	}()
+
+	select {
+	case res := <-ch:
+		return res.result, res.err
+	case <-time.After(5 * time.Second): // ← timer never cancelled on the happy path
+		return nil, fmt.Errorf("order processing timeout")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// ── Background auditor ────────────────────────────────────────────────────────
+
+// auditInventory is the canary in the coalmine.
+// When BUG 2 fires and stock goes negative, this goroutine logs level=ERROR —
+// the pattern the watcher is configured to detect.
+func auditInventory(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			inventoryMu.RLock()
+			for id, p := range inventory {
+				if p.Stock < 0 {
+					slog.Error("inventory inconsistency detected",
+						"product_id", id,
+						"stock", p.Stock,
+						"detail", "stock is negative — possible TOCTOU race in reserveStock",
+					)
+				}
+			}
+			inventoryMu.RUnlock()
+
+			// BUG 3 symptom: goroutine count grows under load.
+			if n := runtime.NumGoroutine(); n > 30 {
+				slog.Warn("goroutine count elevated",
+					"goroutines", n,
+					"detail", "possible leak — check time.After usage in processOrder",
+				)
+			}
+		}
+	}
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
 
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
@@ -32,165 +281,36 @@ func main() {
 	}))
 	slog.SetDefault(logger)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go auditInventory(ctx)
+
 	mux := http.NewServeMux()
-
-	// Rotas normais
 	mux.HandleFunc("GET /health", healthHandler)
-	mux.HandleFunc("GET /users/{id}", getUserHandler)
-	mux.HandleFunc("GET /divide", divideHandler)
-	mux.HandleFunc("POST /process", processHandler)
+	mux.HandleFunc("GET /products", listProductsHandler)
+	mux.HandleFunc("GET /products/{id}", getProductHandler)
+	mux.HandleFunc("POST /orders", createOrderHandler)
+	mux.HandleFunc("GET /stats", statsHandler)
 
-	// Rota de trigger manual para testes
-	mux.HandleFunc("GET /trigger/{bug}", triggerHandler)
-
-	// Middleware de recovery — captura panics, loga como ERROR e retorna 500
-	handler := withRecovery(withLogging(mux))
-
-	// Goroutine em background com escrita segura em mapa inicializado
-	go buggyWorker()
-
-	slog.Info("app-teste: servidor iniciado", "addr", ":8080")
-	if err := http.ListenAndServe(":8080", handler); err != nil {
-		slog.Error("servidor encerrado", "err", err)
+	slog.Info("inventory service started", "addr", ":8080")
+	if err := http.ListenAndServe(":8080", withLogging(mux)); err != nil {
+		slog.Error("server terminated", "err", err)
 	}
 }
 
-// healthHandler sempre retorna 200 — usado pelo agente para health check.
-func healthHandler(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok"}) //nolint:errcheck
+// ── Middleware ────────────────────────────────────────────────────────────────
+
+type responseWriter struct {
+	http.ResponseWriter
+	status int
 }
 
-// getUserHandler retorna dados de um usuário.
-// FIX BUG 1: verifica se Email é nil antes de desreferenciar o ponteiro.
-func getUserHandler(w http.ResponseWriter, r *http.Request) {
-	idStr := r.PathValue("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "id inválido", http.StatusBadRequest)
-		return
-	}
-
-	user, ok := users[id]
-	if !ok {
-		http.Error(w, "usuário não encontrado", http.StatusNotFound)
-		return
-	}
-
-	// FIX: Email pode ser nil — usa string vazia como fallback seguro
-	email := ""
-	if user.Email != nil {
-		email = *user.Email
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{ //nolint:errcheck
-		"name":  user.Name,
-		"email": email,
-	})
+func (rw *responseWriter) WriteHeader(code int) {
+	rw.status = code
+	rw.ResponseWriter.WriteHeader(code)
 }
 
-// divideHandler divide dois números.
-// FIX BUG 2: retorna 400 quando divisor é zero, evitando panic por divisão por zero.
-func divideHandler(w http.ResponseWriter, r *http.Request) {
-	a, _ := strconv.Atoi(r.URL.Query().Get("a"))
-	b, _ := strconv.Atoi(r.URL.Query().Get("b"))
-
-	// FIX: verifica divisão por zero antes de operar
-	if b == 0 {
-		http.Error(w, "divisão por zero não permitida", http.StatusBadRequest)
-		return
-	}
-
-	result := a / b
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]int{"result": result}) //nolint:errcheck
-}
-
-// processHandler processa um payload JSON.
-// FIX BUG 3: inicializa o mapa cache antes de escrever nele.
-func processHandler(w http.ResponseWriter, r *http.Request) {
-	var payload map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		http.Error(w, "payload inválido", http.StatusBadRequest)
-		return
-	}
-
-	// FIX: inicializa o mapa antes de escrever — evita panic "assignment to entry in nil map"
-	cache := make(map[string]any)
-	for k, v := range payload {
-		cache[k] = v
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(cache) //nolint:errcheck
-}
-
-// triggerHandler aciona bugs manualmente via GET /trigger/{bug}.
-// Útil para testar o watcher sem esperar o worker.
-func triggerHandler(w http.ResponseWriter, r *http.Request) {
-	bug := r.PathValue("bug")
-	switch bug {
-	case "nil-pointer":
-		getUserHandler(w, r.WithContext(r.Context()))
-		http.Redirect(w, r, "/users/2", http.StatusFound)
-	case "divide-zero":
-		http.Redirect(w, r, "/divide?a=10&b=0", http.StatusFound)
-	case "nil-map":
-		http.Redirect(w, r, "/process", http.StatusFound)
-	default:
-		http.Error(w, "bug desconhecido. opções: nil-pointer, divide-zero, nil-map", http.StatusBadRequest)
-	}
-}
-
-// buggyWorker roda em background periodicamente.
-// FIX BUG 3 (worker): inicializa o mapa antes de escrever nele.
-func buggyWorker() {
-	ticker := time.NewTicker(45 * time.Second)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					slog.Error("PANIC no worker background",
-						"error", r,
-						"stack", string(debug.Stack()),
-					)
-				}
-			}()
-
-			// FIX: mapa inicializado com make — sem risco de panic
-			cache := make(map[string]int)
-			cache["tick"] = 1
-			slog.Debug("worker: tick processado", "cache", cache)
-		}()
-	}
-}
-
-// ── Middlewares ──────────────────────────────────────────────────────────────
-
-// withRecovery captura panics, loga como ERROR com stack trace e retorna 500.
-// Sem esse middleware, um panic derrubaria o servidor inteiro.
-func withRecovery(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if rec := recover(); rec != nil {
-				slog.Error("PANIC recovered",
-					"error", rec,
-					"path", r.URL.Path,
-					"method", r.Method,
-					"stack", string(debug.Stack()),
-				)
-				http.Error(w, "internal server error", http.StatusInternalServerError)
-			}
-		}()
-		next.ServeHTTP(w, r)
-	})
-}
-
-// withLogging loga cada requisição com método, path, status e duração.
 func withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -203,7 +323,6 @@ func withLogging(next http.Handler) http.Handler {
 		} else if rw.status >= 400 {
 			level = slog.LevelWarn
 		}
-
 		slog.Log(r.Context(), level, "request",
 			"method", r.Method,
 			"path", r.URL.Path,
@@ -211,14 +330,4 @@ func withLogging(next http.Handler) http.Handler {
 			"duration", time.Since(start).String(),
 		)
 	})
-}
-
-type responseWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (rw *responseWriter) WriteHeader(code int) {
-	rw.status = code
-	rw.ResponseWriter.WriteHeader(code)
 }
