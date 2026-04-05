@@ -30,6 +30,7 @@ fi
 SSH_PID=$!
 echo "[entrypoint] sshd iniciado (PID $SSH_PID)"
 
-# Inicia a aplicação
+# Inicia a aplicação — redireciona stdout+stderr para arquivo que o agente monitora
 echo "[entrypoint] iniciando app-teste..."
-exec /app/app-teste
+mkdir -p /var/log
+exec /app/app-teste 2>&1 | tee /var/log/app.log
