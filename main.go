@@ -45,63 +45,38 @@ var (
 		"sku-003": {ID: "sku-003", Name: "Monitor Stand", Price: 7999, Stock: 3},
 	}
 
-	// orderSeq uses atomic correctly — intentional contrast to make a reviewer
-	// think the developer is fluent with concurrency-safe operations.
 	orderSeq atomic.Int64
 
-	// BUG 1 — totalOrders and totalRevenue are incremented concurrently
-	// without synchronization. A plain int64++ compiles to a load+add+store
-	// sequence that is NOT atomic; under concurrent goroutines the CPU can
-	// interleave these three steps, causing lost updates and silent drift.
-	// `go test -race` catches this; regular tests won't.
-	// The presence of atomic.Int64 above makes reviewers assume the author
-	// understood the requirement — which is exactly why this slips through.
-	totalOrders  int64
-	totalRevenue int64
+	// FIX 1 — totalOrders e totalRevenue agora são atomic.Int64, garantindo
+	// que os incrementos concorrentes sejam seguros sem necessidade de mutex
+	// adicional. atomic.Int64.Add executa uma única instrução atômica de
+	// hardware (LOCK XADD em x86), eliminando a janela load+add+store.
+	totalOrders  atomic.Int64
+	totalRevenue atomic.Int64
 )
 
 // ── Inventory helpers ─────────────────────────────────────────────────────────
 
-// reserveStock checks availability then decrements stock.
+// reserveStock verifica disponibilidade e decrementa o estoque de forma atômica.
 //
-// BUG 2 — TOCTOU (Time-Of-Check / Time-Of-Use) race condition.
-//
-// The availability check runs under RLock. That lock is RELEASED before
-// acquiring WLock to perform the decrement. The gap between RUnlock and
-// WLock is a race window: a second concurrent request can read the same
-// (still-positive) stock value, pass the same availability check, and
-// reach the decrement — causing both to subtract from stock independently,
-// driving it negative (oversell).
-//
-// This pattern looks correct to most reviewers because every individual
-// critical section is properly guarded. The bug lives in the transition
-// between sections. Go's sync.RWMutex cannot atomically upgrade a read
-// lock to a write lock, so developers commonly fall into this pattern.
-//
-// The fix is a single WLock covering both check and decrement.
+// FIX 2 — A verificação e o decremento agora ocorrem dentro de um único
+// WLock, eliminando a janela de corrida TOCTOU que existia anteriormente
+// entre o RUnlock da fase de leitura e o Lock da fase de escrita.
+// Nenhuma outra goroutine consegue observar nem modificar o estoque entre
+// o check e o decrement enquanto o WLock estiver ativo.
 func reserveStock(productID string, qty int) (*Product, error) {
-	// Phase 1: read current stock under read lock.
-	inventoryMu.RLock()
-	product, ok := inventory[productID]
-	if !ok {
-		inventoryMu.RUnlock()
-		return nil, fmt.Errorf("product not found: %s", productID)
-	}
-	available := product.Stock
-	inventoryMu.RUnlock() // ← lock released here
-
-	// ← RACE WINDOW: another goroutine can enter Phase 1, observe the same
-	//   `available` value, pass the check below, and reach Phase 2 simultaneously.
-
-	if available < qty {
-		return nil, fmt.Errorf("insufficient stock: have %d, need %d", available, qty)
-	}
-
-	// Phase 2: decrement under write lock.
 	inventoryMu.Lock()
 	defer inventoryMu.Unlock()
-	// Both racing goroutines eventually arrive here and each subtracts qty —
-	// total deduction is 2×qty, stock can go negative.
+
+	product, ok := inventory[productID]
+	if !ok {
+		return nil, fmt.Errorf("product not found: %s", productID)
+	}
+
+	// Check e decrement atômicos sob o mesmo WLock — sem janela de corrida.
+	if product.Stock < qty {
+		return nil, fmt.Errorf("insufficient stock: have %d, need %d", product.Stock, qty)
+	}
 	product.Stock -= qty
 	return product, nil
 }
@@ -156,13 +131,13 @@ func createOrderHandler(w http.ResponseWriter, r *http.Request) {
 	result, err := processOrder(r.Context(), req)
 	if err != nil {
 		slog.Error("order failed", "product_id", req.ProductID, "qty", req.Quantity, "err", err)
-		totalOrders++ // BUG 1: unprotected
+		totalOrders.Add(1) // FIX 1: operação atômica
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 
-	totalOrders++                          // BUG 1: unprotected
-	totalRevenue += int64(result.Total)    // BUG 1: unprotected
+	totalOrders.Add(1)                        // FIX 1: operação atômica
+	totalRevenue.Add(int64(result.Total))     // FIX 1: operação atômica
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -172,8 +147,8 @@ func createOrderHandler(w http.ResponseWriter, r *http.Request) {
 func statsHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"total_orders":   totalOrders,
-		"total_revenue":  totalRevenue,
+		"total_orders":   totalOrders.Load(),
+		"total_revenue":  totalRevenue.Load(),
 		"order_sequence": orderSeq.Load(),
 		"goroutines":     runtime.NumGoroutine(),
 	}) //nolint:errcheck
@@ -181,24 +156,14 @@ func statsHandler(w http.ResponseWriter, _ *http.Request) {
 
 // ── Order processing ──────────────────────────────────────────────────────────
 
-// processOrder executes an order with a hard deadline.
+// processOrder executa um pedido com deadline máximo de 5 segundos.
 //
-// BUG 3 — Goroutine leak via time.After.
-//
-// time.After(d) internally creates a time.Timer whose channel is sent to
-// after d. When the order completes before the timeout fires (the common
-// case), the select returns on the `ch` channel — but the underlying timer
-// is NEVER stopped. It remains alive in the Go runtime's timer heap for the
-// full 5 seconds, keeping the backing goroutine and channel allocated.
-//
-// At 200 requests/second this sustains ~1 000 leaked timer objects at any
-// point in time. The goroutine count visible via /stats climbs steadily.
-// Under sustained load this manifests as elevated memory and GC pressure.
-//
-// The fix is one line: replace time.After with time.NewTimer and call
-// timer.Stop() in a defer. This is documented in the time.After godoc
-// ("The underlying Timer will not be recovered by the garbage collector
-// if the timer fires"), yet it appears frequently in real codebases.
+// FIX 3 — Substituído time.After por time.NewTimer com defer timer.Stop().
+// time.After cria um timer interno que nunca é cancelado quando o select
+// retorna por outro case (happy path), mantendo o timer vivo no heap do
+// runtime pelo tempo total configurado (5s). Com time.NewTimer + Stop(),
+// o timer é cancelado imediatamente ao sair do select, liberando o recurso
+// e evitando o vazamento acumulado sob carga.
 func processOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
 	type outcome struct {
 		result *OrderResult
@@ -226,10 +191,14 @@ func processOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
 		}}
 	}()
 
+	// FIX 3: timer explicitamente cancelado ao sair do select.
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+
 	select {
 	case res := <-ch:
 		return res.result, res.err
-	case <-time.After(5 * time.Second): // ← timer never cancelled on the happy path
+	case <-timer.C:
 		return nil, fmt.Errorf("order processing timeout")
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -238,9 +207,7 @@ func processOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
 
 // ── Background auditor ────────────────────────────────────────────────────────
 
-// auditInventory is the canary in the coalmine.
-// When BUG 2 fires and stock goes negative, this goroutine logs level=ERROR —
-// the pattern the watcher is configured to detect.
+// auditInventory monitora a consistência do inventário periodicamente.
 func auditInventory(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
@@ -262,7 +229,6 @@ func auditInventory(ctx context.Context) {
 			}
 			inventoryMu.RUnlock()
 
-			// BUG 3 symptom: goroutine count grows under load.
 			if n := runtime.NumGoroutine(); n > 30 {
 				slog.Warn("goroutine count elevated",
 					"goroutines", n,
