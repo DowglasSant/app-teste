@@ -45,63 +45,49 @@ var (
 		"sku-003": {ID: "sku-003", Name: "Monitor Stand", Price: 7999, Stock: 3},
 	}
 
-	// orderSeq uses atomic correctly — intentional contrast to make a reviewer
-	// think the developer is fluent with concurrency-safe operations.
 	orderSeq atomic.Int64
 
-	// BUG 1 — totalOrders and totalRevenue are incremented concurrently
-	// without synchronization. A plain int64++ compiles to a load+add+store
-	// sequence that is NOT atomic; under concurrent goroutines the CPU can
-	// interleave these three steps, causing lost updates and silent drift.
-	// `go test -race` catches this; regular tests won't.
-	// The presence of atomic.Int64 above makes reviewers assume the author
-	// understood the requirement — which is exactly why this slips through.
-	totalOrders  int64
-	totalRevenue int64
+	// FIX 1 — totalOrders e totalRevenue promovidos de int64 para atomic.Int64.
+	//
+	// O bug original incrementava os contadores com ++ e += sem qualquer
+	// sincronização. Essas operações compilam para load+add+store (três
+	// instruções), e sob acesso concorrente as goroutines podem intercalar
+	// essas etapas, causando lost-updates silenciosos no contador.
+	//
+	// atomic.Int64.Add executa uma única instrução atômica de hardware
+	// (LOCK XADD em x86), eliminando a janela de corrida.
+	totalOrders  atomic.Int64
+	totalRevenue atomic.Int64
 )
 
 // ── Inventory helpers ─────────────────────────────────────────────────────────
 
-// reserveStock checks availability then decrements stock.
+// reserveStock verifica disponibilidade e decrementa o estoque de forma atômica.
 //
-// BUG 2 — TOCTOU (Time-Of-Check / Time-Of-Use) race condition.
+// FIX 2 — Corrigida race condition TOCTOU (Time-Of-Check / Time-Of-Use).
 //
-// The availability check runs under RLock. That lock is RELEASED before
-// acquiring WLock to perform the decrement. The gap between RUnlock and
-// WLock is a race window: a second concurrent request can read the same
-// (still-positive) stock value, pass the same availability check, and
-// reach the decrement — causing both to subtract from stock independently,
-// driving it negative (oversell).
+// A implementação original realizava a leitura do estoque sob RLock e o
+// decremento sob WLock separados. O intervalo entre o RUnlock e o Lock
+// criava uma janela de corrida: duas goroutines podiam simultaneamente
+// observar estoque positivo, passar na verificação, e cada uma subtrair
+// qty independentemente — levando o estoque a valores negativos (oversell).
 //
-// This pattern looks correct to most reviewers because every individual
-// critical section is properly guarded. The bug lives in the transition
-// between sections. Go's sync.RWMutex cannot atomically upgrade a read
-// lock to a write lock, so developers commonly fall into this pattern.
-//
-// The fix is a single WLock covering both check and decrement.
+// A correção usa um único WLock cobrindo tanto a verificação quanto o
+// decremento. Nenhuma outra goroutine pode observar ou modificar o estoque
+// entre as duas operações enquanto o lock estiver ativo.
 func reserveStock(productID string, qty int) (*Product, error) {
-	// Phase 1: read current stock under read lock.
-	inventoryMu.RLock()
-	product, ok := inventory[productID]
-	if !ok {
-		inventoryMu.RUnlock()
-		return nil, fmt.Errorf("product not found: %s", productID)
-	}
-	available := product.Stock
-	inventoryMu.RUnlock() // ← lock released here
-
-	// ← RACE WINDOW: another goroutine can enter Phase 1, observe the same
-	//   `available` value, pass the check below, and reach Phase 2 simultaneously.
-
-	if available < qty {
-		return nil, fmt.Errorf("insufficient stock: have %d, need %d", available, qty)
-	}
-
-	// Phase 2: decrement under write lock.
 	inventoryMu.Lock()
 	defer inventoryMu.Unlock()
-	// Both racing goroutines eventually arrive here and each subtracts qty —
-	// total deduction is 2×qty, stock can go negative.
+
+	product, ok := inventory[productID]
+	if !ok {
+		return nil, fmt.Errorf("product not found: %s", productID)
+	}
+
+	// Verificação e decremento atômicos sob o mesmo WLock — sem janela de corrida.
+	if product.Stock < qty {
+		return nil, fmt.Errorf("insufficient stock: have %d, need %d", product.Stock, qty)
+	}
 	product.Stock -= qty
 	return product, nil
 }
@@ -156,13 +142,13 @@ func createOrderHandler(w http.ResponseWriter, r *http.Request) {
 	result, err := processOrder(r.Context(), req)
 	if err != nil {
 		slog.Error("order failed", "product_id", req.ProductID, "qty", req.Quantity, "err", err)
-		totalOrders++ // BUG 1: unprotected
+		totalOrders.Add(1) // FIX 1: operação atômica
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 
-	totalOrders++                          // BUG 1: unprotected
-	totalRevenue += int64(result.Total)    // BUG 1: unprotected
+	totalOrders.Add(1)                    // FIX 1: operação atômica
+	totalRevenue.Add(int64(result.Total)) // FIX 1: operação atômica
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -172,8 +158,8 @@ func createOrderHandler(w http.ResponseWriter, r *http.Request) {
 func statsHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"total_orders":   totalOrders,
-		"total_revenue":  totalRevenue,
+		"total_orders":   totalOrders.Load(),  // FIX 1: leitura atômica
+		"total_revenue":  totalRevenue.Load(), // FIX 1: leitura atômica
 		"order_sequence": orderSeq.Load(),
 		"goroutines":     runtime.NumGoroutine(),
 	}) //nolint:errcheck
@@ -181,24 +167,17 @@ func statsHandler(w http.ResponseWriter, _ *http.Request) {
 
 // ── Order processing ──────────────────────────────────────────────────────────
 
-// processOrder executes an order with a hard deadline.
+// processOrder executa um pedido com deadline máximo de 5 segundos.
 //
-// BUG 3 — Goroutine leak via time.After.
+// FIX 3 — Substituído time.After por time.NewTimer com defer timer.Stop().
 //
-// time.After(d) internally creates a time.Timer whose channel is sent to
-// after d. When the order completes before the timeout fires (the common
-// case), the select returns on the `ch` channel — but the underlying timer
-// is NEVER stopped. It remains alive in the Go runtime's timer heap for the
-// full 5 seconds, keeping the backing goroutine and channel allocated.
+// time.After(d) cria um timer interno que nunca é cancelado quando o select
+// retorna por outro case (caminho feliz). O timer permanece vivo no heap do
+// runtime pelo tempo total configurado (5s), acumulando vazamentos sob carga.
+// A 200 req/s isso mantém ~1 000 timers ativos simultaneamente.
 //
-// At 200 requests/second this sustains ~1 000 leaked timer objects at any
-// point in time. The goroutine count visible via /stats climbs steadily.
-// Under sustained load this manifests as elevated memory and GC pressure.
-//
-// The fix is one line: replace time.After with time.NewTimer and call
-// timer.Stop() in a defer. This is documented in the time.After godoc
-// ("The underlying Timer will not be recovered by the garbage collector
-// if the timer fires"), yet it appears frequently in real codebases.
+// Com time.NewTimer + Stop(), o timer é cancelado imediatamente ao sair
+// do select via defer, liberando o recurso sem esperar o disparo.
 func processOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
 	type outcome struct {
 		result *OrderResult
@@ -226,10 +205,14 @@ func processOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
 		}}
 	}()
 
+	// FIX 3: timer explicitamente cancelado ao sair do select.
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+
 	select {
 	case res := <-ch:
 		return res.result, res.err
-	case <-time.After(5 * time.Second): // ← timer never cancelled on the happy path
+	case <-timer.C:
 		return nil, fmt.Errorf("order processing timeout")
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -238,9 +221,7 @@ func processOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
 
 // ── Background auditor ────────────────────────────────────────────────────────
 
-// auditInventory is the canary in the coalmine.
-// When BUG 2 fires and stock goes negative, this goroutine logs level=ERROR —
-// the pattern the watcher is configured to detect.
+// auditInventory monitora a consistência do inventário periodicamente.
 func auditInventory(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
@@ -262,11 +243,10 @@ func auditInventory(ctx context.Context) {
 			}
 			inventoryMu.RUnlock()
 
-			// BUG 3 symptom: goroutine count grows under load.
 			if n := runtime.NumGoroutine(); n > 30 {
 				slog.Warn("goroutine count elevated",
 					"goroutines", n,
-					"detail", "possible leak — check time.After usage in processOrder",
+					"detail", "possible timer leak — check processOrder",
 				)
 			}
 		}
